@@ -1,18 +1,23 @@
 import os
 import re
+import json
 import asyncio
 import logging
 import uuid
 import aiofiles
+import httpx
 from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 
+from core.config import settings
 from database.db_manager import DatabaseManager
+from database.model_queries import get_active_model
 from services.system_dynamics import SystemDynamicsEngine
 from services.forecasting import ForecastingEngine
 from services.recommendations import RecommendationEngine
+from mlops.drift import drift_detector
 from schemas.chat_models import (
-    ChatRequest, ChatResponse, ChatMessage, NavTarget, ChatContext
+    ChatRequest, ChatResponse, ChatMessage, ChatSource, NavTarget, ChatContext
 )
 
 logger = logging.getLogger("GeoUtilityAPI.CivicAI")
@@ -79,11 +84,20 @@ class MunicipalToolRegistry:
     Live Application Tools executing async database getters, analytical models, and simulation engines.
     Authoritative source for all live municipal numbers and telemetry.
     """
-    def __init__(self, db_manager: DatabaseManager, root_dir: str):
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        root_dir: str,
+        forecasting_engine: Optional[ForecastingEngine] = None,
+        sd_engine: Optional[SystemDynamicsEngine] = None,
+        rec_engine: Optional[RecommendationEngine] = None,
+        data_engine: Optional[Any] = None,
+    ):
         self.db_manager = db_manager
-        self.sd_engine = SystemDynamicsEngine(db_path=db_manager.db_path, db_manager=db_manager)
-        self.forecasting_engine = ForecastingEngine(db_path=db_manager.db_path, db_manager=db_manager)
-        self.rec_engine = RecommendationEngine(db_path=db_manager.db_path, db_manager=db_manager)
+        self.sd_engine = sd_engine or SystemDynamicsEngine(db_path=db_manager.db_path, db_manager=db_manager)
+        self.forecasting_engine = forecasting_engine or ForecastingEngine(db_path=db_manager.db_path, db_manager=db_manager)
+        self.rec_engine = rec_engine or RecommendationEngine(db_path=db_manager.db_path, db_manager=db_manager)
+        self.data_engine = data_engine
 
     async def get_dashboard_summary(self, year: Optional[int] = None) -> Dict[str, Any]:
         if year is None:
@@ -348,6 +362,140 @@ class MunicipalToolRegistry:
 
         return [o.model_dump() if hasattr(o, "model_dump") else dict(o) for o in outputs[:10]]
 
+    async def list_wards(self, municipality: Optional[str] = None) -> List[Dict[str, Any]]:
+        muni = municipality if municipality and municipality.lower() not in ("none", "all") else None
+        wards = await self.db_manager.get_all_wards(municipality=muni)
+        return [
+            {
+                "ward_no": w.get("ward_no"),
+                "ward_id": w.get("ward_id"),
+                "ward_name": w.get("ward_name"),
+                "municipality": "Tadepalli" if int(w.get("ward_no") or 0) <= 32 else "Mangalagiri",
+                "ward_area_km2": w.get("ward_area_km2"),
+            }
+            for w in wards
+        ]
+
+    async def get_model_metrics(self) -> Dict[str, Any]:
+        metrics = await self.db_manager.get_model_metrics()
+        active_model = None
+        if getattr(self.db_manager, "pg_pool", None) is not None:
+            try:
+                active_model = await get_active_model(self.db_manager)
+            except Exception as exc:
+                logger.warning(f"Could not fetch active model record: {exc}")
+        benchmark = self.data_engine.get_accuracy_benchmark() if self.data_engine else None
+        return {
+            "active_model": active_model,
+            "validation_metrics": metrics[:24] if metrics else [],
+            "accuracy_benchmark": benchmark,
+            "retention_policy": "Retains the latest active model snapshots in S3 and PostgreSQL `models` registry for instant rollback.",
+        }
+
+    async def get_pipeline_forecast(
+        self,
+        ward_id: Optional[str] = None,
+        year_start: Optional[int] = None,
+        year_end: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        is_all = not ward_id or ward_id.strip().lower() in ("all", "allwards", "all_wards", "corporation", "none")
+        norm_id = "all"
+        if not is_all:
+            norm_id = await self._normalize_ward_id(ward_id)
+            if not norm_id:
+                return {"error": f"Ward '{ward_id}' not found."}
+
+        latest_hist = await self.db_manager.get_latest_available_year()
+        sim_years = await self.db_manager.get_simulation_years()
+        start_yr = max(latest_hist + 1, int(year_start)) if year_start else (latest_hist + 1)
+        max_yr = sim_years[-1] if sim_years else (latest_hist + 15)
+        end_yr = min(max_yr, int(year_end)) if year_end else max_yr
+        if start_yr > end_yr:
+            start_yr, end_yr = latest_hist + 1, max_yr
+
+        rows = await self.forecasting_engine.predict_pipeline_length_live(
+            ward_id=norm_id,
+            year_start=start_yr,
+            year_end=end_yr,
+        )
+        if is_all:
+            yearly_totals: Dict[int, Dict[str, Any]] = {}
+            for r in rows:
+                yr = int(r.get("year", 0))
+                bucket = yearly_totals.setdefault(yr, {"year": yr, "water_pipeline_length_km": 0.0, "sewer_pipeline_length_km": 0.0, "wards_count": 0})
+                bucket["water_pipeline_length_km"] += float(r.get("water_pipeline_length_km") or 0.0)
+                bucket["sewer_pipeline_length_km"] += float(r.get("sewer_pipeline_length_km") or 0.0)
+                bucket["wards_count"] += 1
+            summary = [
+                {
+                    "year": yr,
+                    "water_pipeline_length_km": round(v["water_pipeline_length_km"], 2),
+                    "sewer_pipeline_length_km": round(v["sewer_pipeline_length_km"], 2),
+                    "wards_count": v["wards_count"],
+                }
+                for yr, v in sorted(yearly_totals.items())
+            ]
+            return {"target": "All 64 Wards (Corporation Total)", "model": "ExtraTreesRegressor Pipeline", "yearly_totals": summary}
+
+        return {
+            "target": norm_id,
+            "model": "ExtraTreesRegressor Pipeline",
+            "yearly_forecasts": [
+                {
+                    "year": int(r["year"]),
+                    "water_pipeline_length_km": round(float(r.get("water_pipeline_length_km") or 0.0), 2),
+                    "sewer_pipeline_length_km": round(float(r.get("sewer_pipeline_length_km") or 0.0), 2),
+                }
+                for r in sorted(rows, key=lambda x: int(x.get("year", 0)))
+            ],
+        }
+
+    async def get_drift_report(self) -> Dict[str, Any]:
+        df = self.data_engine.df if self.data_engine else None
+        return await asyncio.to_thread(drift_detector.calculate_drift_report, df)
+
+    async def get_sewer_high_utilization_wards(self, threshold_pct: float = 80.0, year: Optional[int] = None) -> Dict[str, Any]:
+        if year is None:
+            year = await self.db_manager.get_latest_available_year()
+        rows = await self.db_manager.get_ward_features(year=year)
+        flagged = []
+        for r in rows:
+            hh = float(r.get("households_total") or 0.0)
+            sc = float(r.get("sewer_connections") or 0.0)
+            cov = min(100.0, (sc / hh) * 100.0) if hh > 0 else 0.0
+            if cov >= threshold_pct:
+                flagged.append({
+                    "ward_id": r.get("ward_id"),
+                    "ward_no": r.get("ward_no"),
+                    "ward_name": r.get("ward_name"),
+                    "sewer_coverage_pct": round(cov, 1),
+                    "sewer_demand_mld": round(float(r.get("sewer_demand_mld") or 0.0), 2),
+                })
+        flagged.sort(key=lambda x: x["sewer_coverage_pct"], reverse=True)
+        return {"year": year, "threshold_pct": threshold_pct, "matching_wards_count": len(flagged), "wards": flagged[:20]}
+
+    async def get_weather_summary(self, year: Optional[int] = None) -> Dict[str, Any]:
+        if year is None:
+            year = await self.db_manager.get_latest_available_year()
+        return await self.db_manager.get_weather(year=year)
+
+    async def get_executive_report(self, ward_id: Optional[str] = None, year: Optional[int] = None) -> Dict[str, Any]:
+        if year is None:
+            year = await self.db_manager.get_latest_available_year()
+        if ward_id and ward_id.lower() not in ("all", "corporation", "none"):
+            return await self.get_ward_details(ward_id, year)
+        summary, gaps, alerts = await asyncio.gather(
+            self.get_dashboard_summary(year),
+            self.get_infrastructure_gaps(year),
+            self.get_civic_alerts(year),
+        )
+        return {
+            "year": year,
+            "dashboard_summary": summary,
+            "top_infrastructure_gaps": gaps[:5],
+            "top_alerts": alerts[:5],
+        }
+
     async def _normalize_ward_id(self, raw_input: Optional[str]) -> Optional[str]:
         all_wards = await self.db_manager.get_all_wards()
         if not all_wards or not raw_input:
@@ -380,16 +528,482 @@ class MunicipalToolRegistry:
 class MunicipalAIOrchestrator:
     """
     CivicAI Unified Orchestrator handling:
+    - Google Gemini LLM reasoning with live MTMC Function Calling (when GEMINI_API_KEY is configured)
     - Multi-Turn Conversation Context Resolution
-    - Live Tool Dispatching across Supabase PostgreSQL, ML Forecasts, System Dynamics, and CapEx engines
-    - Strict Grounding and Zero-Hallucination Guardrails
-    - Modular Response Synthesis with Markdown & Visual Indicators
+    - Live Tool Dispatching across Supabase PostgreSQL, ML Forecasts, System Dynamics, Drift, and CapEx engines
+    - Graceful deterministic fallback when Gemini is unavailable or unconfigured
     """
-    def __init__(self, db_manager: DatabaseManager, root_dir: str):
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        root_dir: str,
+        forecasting_engine: Optional[ForecastingEngine] = None,
+        sd_engine: Optional[SystemDynamicsEngine] = None,
+        rec_engine: Optional[RecommendationEngine] = None,
+        data_engine: Optional[Any] = None,
+    ):
         self.db_manager = db_manager
         self.root_dir = root_dir
         self.knowledge_base = ApplicationKnowledgeBase(root_dir)
-        self.tools = MunicipalToolRegistry(db_manager, root_dir)
+        self.tools = MunicipalToolRegistry(
+            db_manager=db_manager,
+            root_dir=root_dir,
+            forecasting_engine=forecasting_engine,
+            sd_engine=sd_engine,
+            rec_engine=rec_engine,
+            data_engine=data_engine,
+        )
+
+    @staticmethod
+    def _gemini_tool_declarations() -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": "get_dashboard_summary",
+                "description": "Get corporation-wide KPI summary across all 64 MTMC wards for a given year (water supply, water demand, deficit, sewer generation, STP utilization, flood hotspots, active alerts).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"year": {"type": "INTEGER", "description": "Historical year (2017-2025/2026). Defaults to latest available year."}},
+                },
+            },
+            {
+                "name": "list_wards",
+                "description": "List administrative wards in MTMC, optionally filtered by municipality ('tadepalli' or 'mangalagiri').",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"municipality": {"type": "STRING", "description": "Optional: 'tadepalli', 'mangalagiri', or 'none'."}},
+                },
+            },
+            {
+                "name": "get_ward_details",
+                "description": "Get detailed demographics, water supply/demand, sewerage, drainage, 9-year history, and 5-year forecast for a specific ward.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Ward number (1-64), ward name, or ward_id (e.g. '7' or 'Ward 7')."},
+                        "year": {"type": "INTEGER", "description": "Optional historical year."},
+                    },
+                    "required": ["ward_id"],
+                },
+            },
+            {
+                "name": "get_water_balance",
+                "description": "Get water supply, water demand, deficit (MLD), and per-capita LPCD for a specific ward or the entire corporation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name, or 'all' for corporation total."},
+                        "year": {"type": "INTEGER", "description": "Optional historical year."},
+                    },
+                },
+            },
+            {
+                "name": "get_top_deficit_wards",
+                "description": "Get the wards with the largest water supply deficits (MLD) ranked highest to lowest.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "limit": {"type": "INTEGER", "description": "Number of top wards to return (default 5, max 20)."},
+                        "year": {"type": "INTEGER", "description": "Historical year (default 2025)."},
+                    },
+                },
+            },
+            {
+                "name": "get_sewer_status",
+                "description": "Get sewerage generation, STP capacity/utilization, and UGD connection coverage for a ward or the corporation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name, or 'all'."},
+                        "year": {"type": "INTEGER", "description": "Optional historical year."},
+                    },
+                },
+            },
+            {
+                "name": "get_sewer_high_utilization_wards",
+                "description": "Find wards whose sewer network coverage/utilization meets or exceeds a percentage threshold (e.g. 80%).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "threshold_pct": {"type": "NUMBER", "description": "Percentage threshold (default 80.0)."},
+                        "year": {"type": "INTEGER", "description": "Optional historical year."},
+                    },
+                },
+            },
+            {
+                "name": "get_forecast",
+                "description": "Get live ML ensemble projections (2026-2040: Random Forest + XGBoost + ARIMA) for population, water demand, and sewer demand.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Ward number/name, or 'all' for corporation."},
+                        "metric": {"type": "STRING", "description": "Metric focus such as 'water', 'sewer', or 'population'."},
+                    },
+                },
+            },
+            {
+                "name": "get_pipeline_forecast",
+                "description": "Get live Extra Trees Regressor forecasts (2026-2040) for water pipeline length (km) and sewer pipeline length (km).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Ward number/name, or 'all' for corporation totals."},
+                        "year_start": {"type": "INTEGER", "description": "Start forecast year (e.g. 2026)."},
+                        "year_end": {"type": "INTEGER", "description": "End forecast year (e.g. 2040)."},
+                    },
+                },
+            },
+            {
+                "name": "get_flood_risk",
+                "description": "Get stormwater drainage length, drainage density (km/km2), flood risk classification, and rainfall summary.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name, or 'all'."},
+                        "year": {"type": "INTEGER", "description": "Optional historical year."},
+                    },
+                },
+            },
+            {
+                "name": "get_weather_summary",
+                "description": "Get historical rainfall and temperature trends for MTMC.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"year": {"type": "INTEGER", "description": "Optional historical year."}},
+                },
+            },
+            {
+                "name": "get_urban_growth",
+                "description": "Get satellite built-up area expansion and vegetation loss trends (2017-2025) across wards.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_infrastructure_gaps",
+                "description": "Get automated infrastructure and service gaps with severity, evidence, and estimated cost.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "year": {"type": "INTEGER", "description": "Optional year."},
+                        "municipality": {"type": "STRING", "description": "Optional: 'tadepalli', 'mangalagiri', or 'none'."},
+                    },
+                },
+            },
+            {
+                "name": "get_civic_alerts",
+                "description": "Get active civic alerts, critical water deficits, and threshold warnings.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"year": {"type": "INTEGER", "description": "Optional year."}},
+                },
+            },
+            {
+                "name": "get_recommendations",
+                "description": "Get prioritized SSR-calibrated engineering recommendations and CapEx interventions.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name."},
+                        "scenario": {"type": "STRING", "description": "Scenario label, default 'Business as Usual'."},
+                    },
+                },
+            },
+            {
+                "name": "compare_wards",
+                "description": "Compare two MTMC wards side by side across population, water supply/demand, sewerage, built-up area, and drainage.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id_1": {"type": "STRING", "description": "First ward number or name."},
+                        "ward_id_2": {"type": "STRING", "description": "Second ward number or name."},
+                        "year": {"type": "INTEGER", "description": "Comparison year (default 2025)."},
+                    },
+                    "required": ["ward_id_1", "ward_id_2"],
+                },
+            },
+            {
+                "name": "run_planning_scenario",
+                "description": "Run the 7-stock System Dynamics simulation with policy levers (population growth multiplier, LPCD, NRW %, water reuse %).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "pop_growth_multiplier": {"type": "NUMBER", "description": "Population growth multiplier (e.g. 1.15 for +15%)."},
+                        "lpcd": {"type": "NUMBER", "description": "Target per-capita water demand in LPCD (default 135.0)."},
+                        "nrw": {"type": "NUMBER", "description": "Non-Revenue Water loss percentage (default 20.0)."},
+                        "water_reuse": {"type": "NUMBER", "description": "Treated wastewater reuse percentage (default 0.0)."},
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name or 'all'."},
+                    },
+                },
+            },
+            {
+                "name": "get_model_metrics",
+                "description": "Get ML validation metrics (MAE, RMSE, sMAPE, R2, underprediction, peak error), active model registry info, accuracy benchmarks, and retention policy.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_drift_report",
+                "description": "Run two-sample Kolmogorov-Smirnov statistical drift detection across utility and climate telemetry features.",
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_executive_report",
+                "description": "Compile a combined executive summary report for MTMC or a specific ward with top gaps and alerts.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "ward_id": {"type": "STRING", "description": "Optional ward number/name."},
+                        "year": {"type": "INTEGER", "description": "Optional year."},
+                    },
+                },
+            },
+            {
+                "name": "navigate_to_module",
+                "description": "Provide a UI button that navigates the user to a specific GeoUtilityAI dashboard module.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "tab": {
+                            "type": "STRING",
+                            "description": "Module tab ID: 'dashboard', 'ward-intel', 'forecasting', 'pipeline-forecast', 'scenarios', 'utility-balance', 'urban-growth', 'drainage', 'infrastructure-gaps', 'alerts', 'data-manager', 'model-intel', or 'settings'.",
+                        },
+                        "ward_id": {"type": "STRING", "description": "Optional ward_id to focus."},
+                        "label": {"type": "STRING", "description": "Human-readable button label."},
+                    },
+                    "required": ["tab", "label"],
+                },
+            },
+        ]
+
+    async def _execute_gemini_tool(
+        self,
+        name: str,
+        args: Dict[str, Any],
+        context: ChatContext,
+    ) -> Tuple[Any, Optional[ChatSource], Optional[NavTarget]]:
+        args = args or {}
+        default_year = context.selected_year
+        default_muni = context.selected_municipality if context.selected_municipality != "none" else None
+
+        if name == "get_dashboard_summary":
+            data = await self.tools.get_dashboard_summary(args.get("year") or default_year)
+            return data, ChatSource(title="Dashboard Summary", module="PostgreSQL Telemetry", detail=f"Year {data.get('year')}"), None
+        if name == "list_wards":
+            data = await self.tools.list_wards(args.get("municipality") or default_muni)
+            return data, ChatSource(title="Ward Registry", module="PostgreSQL Wards", detail=f"{len(data)} wards"), None
+        if name == "get_ward_details":
+            w = args.get("ward_id") or context.selected_ward or "Ward 1"
+            data = await self.tools.get_ward_details(w, args.get("year") or default_year)
+            return data, ChatSource(title=f"Ward Details ({w})", module="Ward Telemetry & Forecasts"), None
+        if name == "get_water_balance":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_water_balance(w, args.get("year") or default_year, default_muni)
+            return data, ChatSource(title="Water Balance", module="Utility Telemetry"), None
+        if name == "get_top_deficit_wards":
+            limit = min(20, max(1, int(args.get("limit") or 5)))
+            yr = int(args.get("year") or default_year or 2025)
+            data = await self.tools.get_top_deficit_wards(limit=limit, year=yr)
+            return data, ChatSource(title=f"Top {limit} Deficit Wards", module="Water Balance Ranking", detail=f"Year {yr}"), None
+        if name == "get_sewer_status":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_sewer_status(w, args.get("year") or default_year)
+            return data, ChatSource(title="Sewerage & STP Status", module="Sewerage Telemetry"), None
+        if name == "get_sewer_high_utilization_wards":
+            thresh = float(args.get("threshold_pct") or 80.0)
+            data = await self.tools.get_sewer_high_utilization_wards(thresh, args.get("year") or default_year)
+            return data, ChatSource(title="High Sewer Coverage Wards", module="Sewerage Telemetry", detail=f">= {thresh}%"), None
+        if name == "get_forecast":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_forecast(w, args.get("metric") or "water")
+            return data, ChatSource(title="ML Demand Forecast", module="RF + XGBoost + ARIMA Ensemble"), None
+        if name == "get_pipeline_forecast":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_pipeline_forecast(w, args.get("year_start"), args.get("year_end"))
+            return data, ChatSource(title="Pipeline Length Forecast", module="ExtraTreesRegressor Pipeline"), None
+        if name == "get_flood_risk":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_flood_risk(w, args.get("year") or default_year)
+            return data, ChatSource(title="Flood Risk & Drainage", module="Stormwater Telemetry"), None
+        if name == "get_weather_summary":
+            data = await self.tools.get_weather_summary(args.get("year") or default_year)
+            return data, ChatSource(title="Weather & Rainfall", module="Climate Telemetry"), None
+        if name == "get_urban_growth":
+            data = await self.tools.get_urban_growth()
+            return data[:25], ChatSource(title="Urban Growth (2017–2025)", module="GeoAI Land Cover"), None
+        if name == "get_infrastructure_gaps":
+            data = await self.tools.get_infrastructure_gaps(args.get("year") or default_year, args.get("municipality") or default_muni)
+            return data[:20], ChatSource(title="Infrastructure Gaps", module="Gap Assessment Engine"), None
+        if name == "get_civic_alerts":
+            data = await self.tools.get_civic_alerts(args.get("year") or default_year)
+            return data[:20], ChatSource(title="Civic Alerts", module="Threshold Monitoring"), None
+        if name == "get_recommendations":
+            w = args.get("ward_id") or context.selected_ward
+            data = await self.tools.get_recommendations(w, args.get("scenario") or "Business as Usual")
+            return data[:15], ChatSource(title="CapEx Recommendations", module="Analytical Rules Engine"), None
+        if name == "compare_wards":
+            data = await self.tools.compare_wards(
+                str(args.get("ward_id_1", "1")),
+                str(args.get("ward_id_2", "2")),
+                int(args.get("year") or default_year or 2025),
+            )
+            return data, ChatSource(title="Ward Comparison", module="Ward Telemetry"), None
+        if name == "run_planning_scenario":
+            data = await self.tools.run_planning_scenario(
+                pop_growth_multiplier=float(args.get("pop_growth_multiplier") or 1.0),
+                lpcd=float(args.get("lpcd") or 135.0),
+                nrw=float(args.get("nrw") or 20.0),
+                water_reuse=float(args.get("water_reuse") or 0.0),
+                ward_id=args.get("ward_id") or context.selected_ward,
+            )
+            return data, ChatSource(title="System Dynamics Simulation", module="7-Stock SD Engine"), None
+        if name == "get_model_metrics":
+            data = await self.tools.get_model_metrics()
+            return data, ChatSource(title="ML Model Metrics & Registry", module="MLOps Validation & Registry"), None
+        if name == "get_drift_report":
+            data = await self.tools.get_drift_report()
+            return data, ChatSource(title="Statistical Drift Report", module="KS-Test Drift Detector"), None
+        if name == "get_executive_report":
+            data = await self.tools.get_executive_report(args.get("ward_id") or context.selected_ward, args.get("year") or default_year)
+            return data, ChatSource(title="Executive Report", module="MTMC Reporting Engine"), None
+        if name == "navigate_to_module":
+            nav = NavTarget(
+                tab=str(args.get("tab") or "dashboard"),
+                ward_id=args.get("ward_id"),
+                label=str(args.get("label") or "Open Module"),
+            )
+            return {"status": "navigation_button_attached", "tab": nav.tab, "label": nav.label}, None, nav
+
+        return {"error": f"Unknown tool '{name}'"}, None, None
+
+    async def _process_with_gemini(self, request: ChatRequest, session_id: str) -> Optional[ChatResponse]:
+        api_key = (settings.GEMINI_API_KEY or "").strip()
+        if not api_key:
+            return None
+
+        model_name = (settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        context = request.context or ChatContext()
+        prompt = request.message.strip()
+
+        system_instruction = (
+            "You are CivicAI, the intelligent AI assistant inside the GeoUtilityAI Smart Civic Utilities platform "
+            "for the Mangalagiri–Tadepalli Municipal Corporation (MTMC), covering 64 administrative wards "
+            "(Tadepalli: Wards 1–32; Mangalagiri: Wards 33–64).\n\n"
+            "Capabilities & Rules:\n"
+            "1. You can answer ANY question the user asks — both MTMC smart-city / municipal / civil engineering / "
+            "MLOps questions AND general knowledge, math, coding, writing, or conceptual questions.\n"
+            "2. Whenever the user asks about live MTMC data, ward metrics, water supply/demand/deficits, sewerage/STP, "
+            "drainage/flood risk, weather, demand forecasts (2026–2040), pipeline forecasts, urban growth, infrastructure gaps, "
+            "alerts, recommendations, scenarios, ML model metrics/versions, or drift reports, ALWAYS call the provided tools "
+            "first and report numbers strictly from tool outputs without fabricating telemetry.\n"
+            "3. If a ward or year isn't specified in a municipal follow-up question, use the active UI context or conversation history.\n"
+            "4. If the user asks to open or go to a module/page, call `navigate_to_module`.\n"
+            "5. Keep answers clear, well-structured, and concise using Markdown (`###` headings, bullet points, `**bold**`, and Markdown tables for comparisons).\n\n"
+            f"Active UI Context: current_tab={context.current_tab}, selected_ward={context.selected_ward}, "
+            f"selected_year={context.selected_year}, selected_municipality={context.selected_municipality}."
+        )
+
+        contents: List[Dict[str, Any]] = []
+        for turn in (request.history or [])[-10:]:
+            text = (turn.content or "").strip()
+            if not text:
+                continue
+            gemini_role = "model" if turn.role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": text}]})
+        contents.append({"role": "user", "parts": [{"text": prompt}]})
+
+        payload_base: Dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "tools": [{"functionDeclarations": self._gemini_tool_declarations()}],
+            "generationConfig": {"temperature": 0.35, "maxOutputTokens": 2048},
+        }
+
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+        tools_called: List[str] = []
+        sources: List[ChatSource] = []
+        nav_target: Optional[NavTarget] = None
+
+        import routes.deps as deps
+        shared_client = getattr(deps, "http_client", None)
+        owns_client = shared_client is None or getattr(shared_client, "is_closed", False)
+        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) if owns_client else shared_client
+
+        try:
+            for _ in range(4):
+                resp = await client.post(url, headers=headers, json={**payload_base, "contents": contents})
+                if resp.status_code != 200:
+                    logger.warning(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
+                    return None
+
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    return None
+
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                function_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+                text_parts = [p["text"] for p in parts if "text" in p and p.get("text")]
+
+                if not function_calls:
+                    final_text = "\n".join(text_parts).strip()
+                    if not final_text:
+                        return None
+                    suggestions = (
+                        ["Which wards need attention?", "What are the model validation metrics?", "Show pipeline forecast for 2030"]
+                        if tools_called
+                        else ["Ask about Ward 7 water balance", "Show ML model metrics", "Which wards have critical deficits?"]
+                    )
+                    msg = ChatMessage(
+                        role="assistant",
+                        content=final_text,
+                        timestamp=datetime.now().isoformat(),
+                        sources=sources or None,
+                        nav_target=nav_target,
+                        suggested_actions=suggestions,
+                    )
+                    return ChatResponse(
+                        session_id=session_id,
+                        message=msg,
+                        status="SUCCESS",
+                        intent="LLM_TOOL_ASSISTED" if tools_called else "LLM_GENERAL_QA",
+                        tool_called=", ".join(tools_called) if tools_called else "gemini",
+                    )
+
+                contents.append({"role": "model", "parts": parts})
+                tool_execs = await asyncio.gather(
+                    *(self._execute_gemini_tool(fc.get("name", ""), fc.get("args") or {}, context) for fc in function_calls),
+                    return_exceptions=True,
+                )
+
+                fn_response_parts: List[Dict[str, Any]] = []
+                for fc, res in zip(function_calls, tool_execs):
+                    t_name = fc.get("name", "")
+                    tools_called.append(t_name)
+                    if isinstance(res, Exception):
+                        fn_payload = {"error": str(res)}
+                    else:
+                        t_data, t_src, t_nav = res
+                        if t_src:
+                            sources.append(t_src)
+                        if t_nav:
+                            nav_target = t_nav
+                        serialized = json.dumps(t_data, default=str)
+                        if len(serialized) > 18000:
+                            fn_payload = {"truncated": True, "preview": serialized[:18000]}
+                        else:
+                            fn_payload = {"result": t_data}
+                    fn_response_parts.append({
+                        "functionResponse": {
+                            "name": t_name,
+                            "response": fn_payload,
+                        }
+                    })
+                contents.append({"role": "user", "parts": fn_response_parts})
+
+            return None
+        except Exception as exc:
+            logger.warning(f"Gemini processing failed, falling back to local engine: {exc}")
+            return None
+        finally:
+            if owns_client:
+                await client.aclose()
 
     async def process_chat(self, request: ChatRequest) -> ChatResponse:
         await self.knowledge_base.ensure_loaded()
@@ -398,6 +1012,11 @@ class MunicipalAIOrchestrator:
         prompt = request.message.strip()
         context = request.context or ChatContext()
         history = request.history or []
+
+        # Primary Path: Google Gemini LLM + Live MTMC Function Calling
+        llm_response = await self._process_with_gemini(request, session_id)
+        if llm_response is not None:
+            return llm_response
 
         # 0. Multi-Turn Context Extraction from Recent Conversation Turns
         history_ward, history_comparison, history_municipality, history_intent, history_scenario_params = await self._extract_conversation_context(history)
@@ -899,7 +1518,16 @@ class MunicipalAIOrchestrator:
             return text, ["Explain the current water situation", "Which wards need attention?"]
 
         if intent == "OFF_TOPIC" or detected_ward == "INVALID_WARD" or tool_data is None or (isinstance(tool_data, dict) and "error" in tool_data):
-            text = "I don't have data for that specific request. Please try asking about the 64 administrative MTMC wards or current municipal metrics."
+            if detected_ward == "INVALID_WARD" or (isinstance(tool_data, dict) and "error" in tool_data):
+                text = "I don't have data for that specific ward or year. Please ask about the 64 MTMC administrative wards (Wards 1–64) across 2017–2040."
+            elif not (settings.GEMINI_API_KEY or "").strip():
+                text = (
+                    "General open-ended Q&A requires `GEMINI_API_KEY` to be configured on the backend. "
+                    "In local mode, I can answer questions about MTMC's 64 wards, water supply/demand, sewerage, flood risk, "
+                    "forecasts (2026–2040), infrastructure gaps, alerts, and policy scenarios."
+                )
+            else:
+                text = "I couldn't reach the AI reasoning service just now. Please try rephrasing or ask about the 64 administrative MTMC wards or current municipal metrics."
             suggestions = [
                 "Which wards need attention?",
                 "Explain the current water situation",

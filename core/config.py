@@ -58,6 +58,10 @@ class Settings(BaseModel):
     ZEPTOMAIL_FROM_NAME: str = os.getenv("ZEPTOMAIL_FROM_NAME", "MTMC Civic Utilities Platform")
     OTP_EXPIRE_MINUTES: int = int(os.getenv("OTP_EXPIRE_MINUTES", "10"))
 
+    # CivicAI Assistant (Google Gemini LLM + Live Tool Calling)
+    GEMINI_API_KEY: Optional[str] = os.getenv("GEMINI_API_KEY")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
     # Raw master dataset path (fallback if needed)
     RAW_DATASET_PATH: str = os.getenv(
         "RAW_DATASET_PATH",

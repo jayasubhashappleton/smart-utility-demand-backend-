@@ -2,7 +2,7 @@
 import logging
 from typing import List
 from fastapi import APIRouter, HTTPException, Query
-from schemas.chat_models import ChatRequest, ChatApiRequest, ChatApiResponse
+from schemas.chat_models import ChatRequest, ChatResponse
 from schemas.api_models import RecommendationOut, IntelligenceSummaryOut
 from routes.deps import chat_orchestrator, db_manager, rec_engine
 
@@ -10,14 +10,14 @@ logger = logging.getLogger("GeoUtilityChat")
 router = APIRouter(tags=["AI Municipal Assistant & Recommendations"])
 
 
-@router.post("/api/chat", response_model=ChatApiResponse)
-async def post_chat(request: ChatApiRequest):
+@router.post("/api/chat", response_model=ChatResponse)
+async def post_chat(request: ChatRequest):
     """
     Unified Single Municipal AI Assistant conversational endpoint.
-    Handles intent detection, tool calls, and RAG knowledge retrieval.
+    Handles LLM reasoning, live MTMC tool calls, multi-turn history, UI context, and fallback routing.
     """
     try:
-        return await chat_orchestrator.process_chat(ChatRequest(message=request.message))
+        return await chat_orchestrator.process_chat(request)
     except Exception as e:
         logger.error(f"Chat processing error: {e}", exc_info=True)
         raise HTTPException(

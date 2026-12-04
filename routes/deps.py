@@ -36,4 +36,11 @@ retraining_pipeline = RetrainingPipeline(
 # App root directory for chatbot RAG documents
 current_dir = os.path.dirname(os.path.abspath(__file__))
 app_root_dir = os.path.abspath(os.path.join(current_dir, "..", ".."))
-chat_orchestrator = MunicipalAIOrchestrator(db_manager=db_manager, root_dir=app_root_dir)
+chat_orchestrator = MunicipalAIOrchestrator(
+    db_manager=db_manager,
+    root_dir=app_root_dir,
+    forecasting_engine=forecasting_engine,
+    sd_engine=sd_engine,
+    rec_engine=rec_engine,
+    data_engine=data_engine,
+)
