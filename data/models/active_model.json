@@ -1,0 +1,17 @@
+{
+  "m_id": "M-1",
+  "active_version": "models_2017_2025",
+  "version_name": "models_2017_2025",
+  "storage_type": "AWS_S3",
+  "s3_bucket": "apsudf",
+  "s3_prefix": "models/models_2017_2025/",
+  "rf_route": "models/models_2017_2025/random_forest_model.joblib",
+  "xgb_route": "models/models_2017_2025/xgboost_model.joblib",
+  "arima_route": "models/models_2017_2025/arima_trajectories.joblib",
+  "extra_trees_route": "models/models_2017_2025/extra_trees_pipeline.joblib",
+  "csv_route": "models/models_2017_2025/raw_dataset.csv",
+  "manifest_route": "models/models_2017_2025/manifest.json",
+  "start_year": 2017,
+  "end_year": 2025,
+  "activated_at": "2026-11-27T06:52:53.533523"
+}
